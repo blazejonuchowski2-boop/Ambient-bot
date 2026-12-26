@@ -9,7 +9,6 @@ Webhook: GET/POST /webhook
 import json
 import os
 import random
-import sqlite3
 import urllib.request
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -18,7 +17,8 @@ from urllib.parse import urlparse, parse_qs
 PAGE_ACCESS_TOKEN = os.environ.get("PAGE_ACCESS_TOKEN", "")
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "ambient-bot-verify")
 PORT = int(os.environ.get("PORT", "8080"))
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.db")
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 
 FISH = [
     ("Płotka", 10, 40),
@@ -31,47 +31,32 @@ FISH = [
 RODS = {1: ("Zwykła wędka", 0), 2: ("Wędka pro", 500), 3: ("Wędka legenda", 2000)}
 
 
-def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS players (
-            psid TEXT PRIMARY KEY,
-            chips INTEGER NOT NULL DEFAULT 1000,
-            rod INTEGER NOT NULL DEFAULT 1,
-            last_bonus TEXT NOT NULL DEFAULT '',
-            prison_until TEXT NOT NULL DEFAULT '',
-            last_work TEXT NOT NULL DEFAULT '',
-            weapon INTEGER NOT NULL DEFAULT 0,
-            armor INTEGER NOT NULL DEFAULT 0
-        )"""
+def sb(method, path, body=None):
+    req = urllib.request.Request(
+        f"{SUPABASE_URL}/rest/v1/{path}",
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json",
+            "Prefer": "return=representation,resolution=merge-duplicates",
+        },
+        method=method,
     )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS fish (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            psid TEXT NOT NULL,
-            name TEXT NOT NULL,
-            value INTEGER NOT NULL
-        )"""
-    )
-    cols=[r[1] for r in conn.execute("PRAGMA table_info(players)")]
-    for col,typ in [("prison_until","TEXT NOT NULL DEFAULT ''"),("last_work","TEXT NOT NULL DEFAULT ''"),("weapon","INTEGER NOT NULL DEFAULT 0"),("armor","INTEGER NOT NULL DEFAULT 0")]:
-        if col not in cols:
-            conn.execute(f"ALTER TABLE players ADD COLUMN {col} {typ}")
-    conn.commit()
-    return conn
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = r.read()
+        return json.loads(data) if data else []
 
 
-def player(conn, psid):
-    conn.execute("INSERT OR IGNORE INTO players (psid) VALUES (?)", (psid,))
-    conn.commit()
-    return conn.execute(
-        "SELECT chips, rod, last_bonus, prison_until, last_work, weapon, armor FROM players WHERE psid = ?", (psid,)
-    ).fetchone()
+def get_player(psid):
+    rows = sb("GET", f"players?psid=eq.{psid}&select=*")
+    if not rows:
+        rows = sb("POST", "players", {"psid": psid})
+    return rows[0]
 
 
-def set_chips(conn, psid, chips):
-    conn.execute("UPDATE players SET chips = ? WHERE psid = ?", (chips, psid))
-    conn.commit()
+def update_player(psid, **fields):
+    sb("PATCH", f"players?psid=eq.{psid}", fields)
 
 
 def catch_fish(rod):
@@ -87,8 +72,10 @@ def catch_fish(rod):
 
 
 def handle_command(psid, text):
-    conn = db()
-    chips, rod, last_bonus, prison_until, last_work, weapon, armor = player(conn, psid)
+    pl = get_player(psid)
+    chips, rod = pl["chips"], pl["rod"]
+    last_bonus, prison_until, last_work = pl["last_bonus"], pl["prison_until"], pl["last_work"]
+    weapon, armor = pl["weapon"], pl["armor"]
     parts = text.strip().lower().split()
     if not parts:
         return "Napisz: pomoc"
@@ -120,31 +107,30 @@ def handle_command(psid, text):
 
     if cmd in ("łow", "low", "łowienie"):
         name, value, _ = catch_fish(rod)
-        conn.execute(
-            "INSERT INTO fish (psid, name, value) VALUES (?, ?, ?)",
-            (psid, name, value),
-        )
-        conn.commit()
+        sb("POST", "fish", {"psid": psid, "name": name, "value": value})
         return f"🎣 Złowiłeś: {name} ({value} żetonów). Napisz „sprzedaj”, żeby sprzedać ryby."
 
     if cmd == "plecak":
-        rows = conn.execute(
-            "SELECT name, COUNT(*), SUM(value) FROM fish WHERE psid = ? GROUP BY name",
-            (psid,),
-        ).fetchall()
+        fish_rows = sb("GET", f"fish?psid=eq.{psid}&select=name,value")
+        rows = []
+        for f in fish_rows:
+            for i, (n, c, t) in enumerate(rows):
+                if n == f["name"]:
+                    rows[i] = (n, c + 1, t + f["value"])
+                    break
+            else:
+                rows.append((f["name"], 1, f["value"]))
         if not rows:
             return "Plecak jest pusty. Napisz „łow”."
         lines = [f"• {name} x{count} = {total} żetonów" for name, count, total in rows]
         return "🎒 Plecak:\n" + "\n".join(lines)
 
     if cmd == "sprzedaj":
-        total = conn.execute(
-            "SELECT COALESCE(SUM(value), 0) FROM fish WHERE psid = ?", (psid,)
-        ).fetchone()[0]
+        total = sum(f["value"] for f in sb("GET", f"fish?psid=eq.{psid}&select=value"))
         if total == 0:
             return "Nie masz ryb do sprzedania. Napisz „łow”."
-        conn.execute("DELETE FROM fish WHERE psid = ?", (psid,))
-        set_chips(conn, psid, chips + total)
+        sb("DELETE", f"fish?psid=eq.{psid}")
+        update_player(psid, chips=chips+total)
         return f"💰 Sprzedałeś ryby za {total} żetonów. Saldo: {chips + total}"
 
     if cmd == "sklep":
@@ -158,7 +144,7 @@ def handle_command(psid, text):
                 return "Masz już maksymalny poziom tego sprzętu."
             if chips<price:
                 return f"Za mało żetonów. Koszt {price}, masz {chips}."
-            conn.execute(f"UPDATE players SET chips=?, {kind}=? WHERE psid=?",(chips-price,level+1,psid)); conn.commit()
+            update_player(psid, chips=chips-price, **{kind: level+1})
             return f"✅ Kupione, poziom {level+1}. Saldo: {chips-price}"
         try:
             level = int(parts[1])
@@ -171,11 +157,7 @@ def handle_command(psid, text):
             return f"Masz już wędkę na poziomie {rod}."
         if chips < price:
             return f"Za mało żetonów. {name} kosztuje {price}, masz {chips}."
-        conn.execute(
-            "UPDATE players SET chips = ?, rod = ? WHERE psid = ?",
-            (chips - price, level, psid),
-        )
-        conn.commit()
+        update_player(psid, chips=chips-price, rod=level)
         return f"✅ Kupiona: {name}. Saldo: {chips - price}"
 
     if cmd == "saldo":
@@ -185,11 +167,7 @@ def handle_command(psid, text):
         today = date.today().isoformat()
         if last_bonus == today:
             return "Bonus na dziś już odebrany. Wróć jutro."
-        conn.execute(
-            "UPDATE players SET chips = ?, last_bonus = ? WHERE psid = ?",
-            (chips + 500, today, psid),
-        )
-        conn.commit()
+        update_player(psid, chips=chips+500, last_bonus=today)
         return f"🎁 +500 żetonów. Saldo: {chips + 500}"
 
     if cmd == "praca":
@@ -197,18 +175,18 @@ def handle_command(psid, text):
             mins=int((datetime.fromisoformat(last_work)+timedelta(hours=1)-now).total_seconds()//60)+1
             return f"⏳ Praca dostępna za {mins} min."
         earn=random.randint(100,300)
-        conn.execute("UPDATE players SET chips=?, last_work=? WHERE psid=?",(chips+earn,now.isoformat(),psid)); conn.commit()
+        update_player(psid, chips=chips+earn, last_work=now.isoformat())
         return f"💼 Zarobiłeś {earn} żetonów. Saldo: {chips+earn}"
 
     if cmd == "napad":
         chance=45+weapon*10
         if random.randint(1,100)<=chance:
             loot=random.randint(200,1000)
-            set_chips(conn,psid,chips+loot)
+            update_player(psid, chips=chips+loot)
             return f"🦹 Napad udany! Łup: {loot} żetonów. Saldo: {chips+loot}"
         until=(now+timedelta(minutes=10)).isoformat()
         fine=min(chips,200)
-        conn.execute("UPDATE players SET chips=?, prison_until=? WHERE psid=?",(chips-fine,until,psid)); conn.commit()
+        update_player(psid, chips=chips-fine, prison_until=until)
         return f"🚨 Wpadłeś! Grzywna {fine} żetonów i 10 min więzienia. Napisz: ucieczka albo wykup."
 
     if cmd in ("wiezienie","więzienie"):
@@ -221,10 +199,10 @@ def handle_command(psid, text):
         if not in_prison:
             return "Nie siedzisz w więzieniu."
         if random.randint(1,100)<=30:
-            conn.execute("UPDATE players SET prison_until='' WHERE psid=?",(psid,)); conn.commit()
+            update_player(psid, prison_until="")
             return "🏃 Uciekłeś z więzienia!"
         until=(now+timedelta(minutes=15)).isoformat()
-        conn.execute("UPDATE players SET prison_until=? WHERE psid=?",(until,psid)); conn.commit()
+        update_player(psid, prison_until=until)
         return "🚨 Złapali Cię przy ucieczce. Kara wydłużona do 15 min."
 
     if cmd == "wykup":
@@ -232,7 +210,7 @@ def handle_command(psid, text):
             return "Nie siedzisz w więzieniu."
         if chips<300:
             return f"Wykup kosztuje 300, masz {chips}."
-        conn.execute("UPDATE players SET chips=?, prison_until='' WHERE psid=?",(chips-300,psid)); conn.commit()
+        update_player(psid, chips=chips-300, prison_until="")
         return f"🔓 Wykupiłeś się. Saldo: {chips-300}"
 
     if cmd == "pojedynek":
@@ -244,15 +222,13 @@ def handle_command(psid, text):
         power=random.randint(1,100)+weapon*10+armor*5
         enemy=random.randint(1,100)
         if power>=enemy:
-            set_chips(conn,psid,chips+bet)
+            update_player(psid, chips=chips+bet)
             return f"⚔️ Wygrywasz pojedynek {power} vs {enemy}! +{bet} żetonów. Saldo: {chips+bet}"
-        set_chips(conn,psid,chips-bet)
+        update_player(psid, chips=chips-bet)
         return f"⚔️ Przegrywasz pojedynek {power} vs {enemy}. -{bet} żetonów. Saldo: {chips-bet}"
 
     if cmd == "ranking":
-        rows = conn.execute(
-            "SELECT psid, chips FROM players ORDER BY chips DESC LIMIT 10"
-        ).fetchall()
+        rows = [(r["psid"], r["chips"]) for r in sb("GET", "players?select=psid,chips&order=chips.desc&limit=10")]
         lines = [f"{i}. Gracz …{p[-4:]} — {c} żetonów" for i, (p, c) in enumerate(rows, 1)]
         return "🏆 Ranking:\n" + "\n".join(lines)
 
@@ -278,7 +254,7 @@ def handle_command(psid, text):
             else:
                 win = 0
             new_chips = chips - bet + win
-            set_chips(conn, psid, new_chips)
+            update_player(psid, chips=new_chips)
             result = f"Wygrana: {win} żetonów" if win else "Brak wygranej"
             return f"🎰 {' | '.join(spin)}\n{result}. Saldo: {new_chips}"
 
@@ -293,7 +269,7 @@ def handle_command(psid, text):
         else:
             return "Napisz: ruletka czerwone 100, ruletka czarne 100 albo ruletka 7 100"
         new_chips = chips - bet + win
-        set_chips(conn, psid, new_chips)
+        update_player(psid, chips=new_chips)
         result = f"Wygrana: {win} żetonów" if win else "Brak wygranej"
         return f"🎡 Wypadło: {number} {color}\n{result}. Saldo: {new_chips}"
 
