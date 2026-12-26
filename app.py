@@ -226,7 +226,12 @@ def send_message(psid, text):
         data=data,
         headers={"Content-Type": "application/json"},
     )
-    urllib.request.urlopen(req, timeout=10)
+    try:
+        urllib.request.urlopen(req, timeout=10)
+    except urllib.error.HTTPError as e:
+        print("Blad wysylania do Meta:", e.code, e.read().decode(errors="ignore"))
+    except Exception as e:
+        print("Blad wysylania do Meta:", repr(e))
 
 
 class Handler(BaseHTTPRequestHandler):
