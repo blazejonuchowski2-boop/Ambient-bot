@@ -17,7 +17,9 @@ from urllib.parse import urlparse, parse_qs
 PAGE_ACCESS_TOKEN = os.environ.get("PAGE_ACCESS_TOKEN", "")
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "ambient-bot-verify")
 PORT = int(os.environ.get("PORT", "8080"))
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+if SUPABASE_URL and not SUPABASE_URL.startswith("http"):
+    SUPABASE_URL = "https://" + SUPABASE_URL
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 
 FISH = [
@@ -72,6 +74,25 @@ def catch_fish(rod):
 
 
 def handle_command(psid, text):
+    _parts = text.strip().lower().split()
+    if _parts and _parts[0] in ("pomoc", "help", "start"):
+        return (
+            "🎣🎰 Ambient Bot\n"
+            "łow — łowisz rybę\n"
+            "plecak — twoje ryby\n"
+            "sprzedaj — sprzedajesz ryby za żetony\n"
+            "sklep — kup lepszą wędkę (sklep 2 / sklep 3)\n"
+            "saldo — twoje żetony\n"
+            "bonus — codzienne 500 żetonów\n"
+            "slots 100 — automat\n"
+            "ruletka czerwone 100 / ruletka czarne 100 / ruletka 7 100\n"
+            "ranking — najbogatsi gracze\n"
+            "praca — zarobek co godzinę\n"
+            "napad — ryzykowny skok, porażka = więzienie\n"
+            "wiezienie / ucieczka / wykup — gdy siedzisz\n"
+            "pojedynek 100 — walka o żetony\n"
+            "sklep bron / sklep pancerz — sprzęt do napadów i pojedynków"
+        )
     pl = get_player(psid)
     chips, rod = pl["chips"], pl["rod"]
     last_bonus, prison_until, last_work = pl["last_bonus"], pl["prison_until"], pl["last_work"]
@@ -319,7 +340,12 @@ class Handler(BaseHTTPRequestHandler):
                 psid = event.get("sender", {}).get("id")
                 text = event.get("message", {}).get("text")
                 if psid and text:
-                    send_message(psid, handle_command(psid, text))
+                    try:
+                        reply = handle_command(psid, text)
+                    except Exception as e:
+                        print("Blad komendy:", repr(e), flush=True)
+                        reply = "⚠️ Baza chwilowo niedostępna, spróbuj za chwilę. Napisz: pomoc"
+                    send_message(psid, reply)
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"EVENT_RECEIVED")
