@@ -614,10 +614,11 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception as e:
                         print("Blad komendy:", repr(e), flush=True)
                         reply = "⚠️ Baza chwilowo niedostępna, spróbuj za chwilę. Napisz: pomoc"
+                    print("Wiadomosc:", text, flush=True)
+                    send_message(psid, reply)
                     _cmd=text.strip().lower().split()[0] if text.strip() else ""
                     if _cmd in EVENT_IMAGES:
                         send_image(psid, EVENT_IMAGES[_cmd])
-                    send_message(psid, reply)
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"EVENT_RECEIVED")
