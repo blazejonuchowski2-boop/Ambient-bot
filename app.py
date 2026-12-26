@@ -11,7 +11,7 @@ import os
 import random
 import sqlite3
 import urllib.request
-from datetime import date
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -38,7 +38,11 @@ def db():
             psid TEXT PRIMARY KEY,
             chips INTEGER NOT NULL DEFAULT 1000,
             rod INTEGER NOT NULL DEFAULT 1,
-            last_bonus TEXT NOT NULL DEFAULT ''
+            last_bonus TEXT NOT NULL DEFAULT '',
+            prison_until TEXT NOT NULL DEFAULT '',
+            last_work TEXT NOT NULL DEFAULT '',
+            weapon INTEGER NOT NULL DEFAULT 0,
+            armor INTEGER NOT NULL DEFAULT 0
         )"""
     )
     conn.execute(
@@ -49,6 +53,11 @@ def db():
             value INTEGER NOT NULL
         )"""
     )
+    cols=[r[1] for r in conn.execute("PRAGMA table_info(players)")]
+    for col,typ in [("prison_until","TEXT NOT NULL DEFAULT ''"),("last_work","TEXT NOT NULL DEFAULT ''"),("weapon","INTEGER NOT NULL DEFAULT 0"),("armor","INTEGER NOT NULL DEFAULT 0")]:
+        if col not in cols:
+            conn.execute(f"ALTER TABLE players ADD COLUMN {col} {typ}")
+    conn.commit()
     return conn
 
 
@@ -56,7 +65,7 @@ def player(conn, psid):
     conn.execute("INSERT OR IGNORE INTO players (psid) VALUES (?)", (psid,))
     conn.commit()
     return conn.execute(
-        "SELECT chips, rod, last_bonus FROM players WHERE psid = ?", (psid,)
+        "SELECT chips, rod, last_bonus, prison_until, last_work, weapon, armor FROM players WHERE psid = ?", (psid,)
     ).fetchone()
 
 
@@ -79,11 +88,16 @@ def catch_fish(rod):
 
 def handle_command(psid, text):
     conn = db()
-    chips, rod, last_bonus = player(conn, psid)
+    chips, rod, last_bonus, prison_until, last_work, weapon, armor = player(conn, psid)
     parts = text.strip().lower().split()
     if not parts:
         return "Napisz: pomoc"
     cmd = parts[0]
+    now = datetime.now()
+    in_prison = bool(prison_until and datetime.fromisoformat(prison_until) > now)
+    if in_prison and cmd not in ("pomoc","help","start","saldo","wiezienie","więzienie","ucieczka","wykup"):
+        mins = int((datetime.fromisoformat(prison_until)-now).total_seconds()//60)+1
+        return f"⛓️ Jesteś w więzieniu jeszcze {mins} min. Napisz: ucieczka albo wykup (300 żetonów)."
 
     if cmd in ("pomoc", "help", "start"):
         return (
@@ -96,7 +110,12 @@ def handle_command(psid, text):
             "bonus — codzienne 500 żetonów\n"
             "slots 100 — automat\n"
             "ruletka czerwone 100 / ruletka czarne 100 / ruletka 7 100\n"
-            "ranking — najbogatsi gracze"
+            "ranking — najbogatsi gracze\n"
+            "praca — zarobek co godzinę\n"
+            "napad — ryzykowny skok, porażka = więzienie\n"
+            "wiezienie / ucieczka / wykup — gdy siedzisz\n"
+            "pojedynek 100 — walka o żetony\n"
+            "sklep bron / sklep pancerz — sprzęt do napadów i pojedynków"
         )
 
     if cmd in ("łow", "low", "łowienie"):
@@ -130,7 +149,17 @@ def handle_command(psid, text):
 
     if cmd == "sklep":
         if len(parts) < 2:
-            return "🎣 Sklep:\nsklep 2 — Wędka pro, 500 żetonów\nsklep 3 — Wędka legenda, 2000 żetonów"
+            return "🎣 Sklep:\nsklep 2 — Wędka pro, 500\nsklep 3 — Wędka legenda, 2000\nsklep bron — broń +1, 800 (lepsze napady i pojedynki)\nsklep pancerz — pancerz +1, 600 (lepsze pojedynki)"
+        if parts[1] in ("bron","broń","pancerz"):
+            kind="weapon" if parts[1] in ("bron","broń") else "armor"
+            price=800 if kind=="weapon" else 600
+            level=weapon if kind=="weapon" else armor
+            if level>=3:
+                return "Masz już maksymalny poziom tego sprzętu."
+            if chips<price:
+                return f"Za mało żetonów. Koszt {price}, masz {chips}."
+            conn.execute(f"UPDATE players SET chips=?, {kind}=? WHERE psid=?",(chips-price,level+1,psid)); conn.commit()
+            return f"✅ Kupione, poziom {level+1}. Saldo: {chips-price}"
         try:
             level = int(parts[1])
         except ValueError:
@@ -162,6 +191,63 @@ def handle_command(psid, text):
         )
         conn.commit()
         return f"🎁 +500 żetonów. Saldo: {chips + 500}"
+
+    if cmd == "praca":
+        if last_work and datetime.fromisoformat(last_work) + timedelta(hours=1) > now:
+            mins=int((datetime.fromisoformat(last_work)+timedelta(hours=1)-now).total_seconds()//60)+1
+            return f"⏳ Praca dostępna za {mins} min."
+        earn=random.randint(100,300)
+        conn.execute("UPDATE players SET chips=?, last_work=? WHERE psid=?",(chips+earn,now.isoformat(),psid)); conn.commit()
+        return f"💼 Zarobiłeś {earn} żetonów. Saldo: {chips+earn}"
+
+    if cmd == "napad":
+        chance=45+weapon*10
+        if random.randint(1,100)<=chance:
+            loot=random.randint(200,1000)
+            set_chips(conn,psid,chips+loot)
+            return f"🦹 Napad udany! Łup: {loot} żetonów. Saldo: {chips+loot}"
+        until=(now+timedelta(minutes=10)).isoformat()
+        fine=min(chips,200)
+        conn.execute("UPDATE players SET chips=?, prison_until=? WHERE psid=?",(chips-fine,until,psid)); conn.commit()
+        return f"🚨 Wpadłeś! Grzywna {fine} żetonów i 10 min więzienia. Napisz: ucieczka albo wykup."
+
+    if cmd in ("wiezienie","więzienie"):
+        if not in_prison:
+            return "🕊️ Jesteś wolny."
+        mins=int((datetime.fromisoformat(prison_until)-now).total_seconds()//60)+1
+        return f"⛓️ Siedzisz jeszcze {mins} min. ucieczka = 30% szans, wykup = 300 żetonów."
+
+    if cmd == "ucieczka":
+        if not in_prison:
+            return "Nie siedzisz w więzieniu."
+        if random.randint(1,100)<=30:
+            conn.execute("UPDATE players SET prison_until='' WHERE psid=?",(psid,)); conn.commit()
+            return "🏃 Uciekłeś z więzienia!"
+        until=(now+timedelta(minutes=15)).isoformat()
+        conn.execute("UPDATE players SET prison_until=? WHERE psid=?",(until,psid)); conn.commit()
+        return "🚨 Złapali Cię przy ucieczce. Kara wydłużona do 15 min."
+
+    if cmd == "wykup":
+        if not in_prison:
+            return "Nie siedzisz w więzieniu."
+        if chips<300:
+            return f"Wykup kosztuje 300, masz {chips}."
+        conn.execute("UPDATE players SET chips=?, prison_until='' WHERE psid=?",(chips-300,psid)); conn.commit()
+        return f"🔓 Wykupiłeś się. Saldo: {chips-300}"
+
+    if cmd == "pojedynek":
+        if len(parts)<2 or not parts[1].isdigit():
+            return "Napisz np.: pojedynek 100"
+        bet=int(parts[1])
+        if bet<=0 or bet>chips:
+            return f"Stawka musi być od 1 do {chips}."
+        power=random.randint(1,100)+weapon*10+armor*5
+        enemy=random.randint(1,100)
+        if power>=enemy:
+            set_chips(conn,psid,chips+bet)
+            return f"⚔️ Wygrywasz pojedynek {power} vs {enemy}! +{bet} żetonów. Saldo: {chips+bet}"
+        set_chips(conn,psid,chips-bet)
+        return f"⚔️ Przegrywasz pojedynek {power} vs {enemy}. -{bet} żetonów. Saldo: {chips-bet}"
 
     if cmd == "ranking":
         rows = conn.execute(
@@ -229,7 +315,7 @@ def send_message(psid, text):
     try:
         urllib.request.urlopen(req, timeout=10)
     except urllib.error.HTTPError as e:
-        print("Blad wysylania do Meta:", e.code, e.read().decode(errors="ignore"))
+        print("Blad wysylania do Meta:", e.code, e.read().decode(errors="ignore"), flush=True)
     except Exception as e:
         print("Blad wysylania do Meta:", repr(e))
 
